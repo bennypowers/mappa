@@ -26,6 +26,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"bennypowers.dev/mappa/inject"
 )
 
 var update = flag.Bool("update", false, "update golden files")
@@ -742,17 +744,14 @@ func TestGenerateInvalidTemplate(t *testing.T) {
 }
 
 func TestGenerateEmptyProject(t *testing.T) {
-	tmpDir := t.TempDir()
+	dir := filepath.Join("testdata", "generate", "no-install")
 
-	stdout, stderr, code := runCLI(t, "generate", "--package", tmpDir)
+	stdout, stderr, code := runCLI(t, "generate", "--package", dir)
 	if code != 0 {
 		t.Fatalf("Expected exit code 0, got %d\nstderr: %s", code, stderr)
 	}
 
-	// Should output empty import map
-	if strings.TrimSpace(stdout) != "{}" {
-		t.Errorf("Expected empty import map {}, got: %s", stdout)
-	}
+	compareOrUpdateGolden(t, filepath.Join(dir, "expected.json"), stdout)
 }
 
 func TestShortFlags(t *testing.T) {
@@ -896,21 +895,27 @@ func TestInjectJSONFormat(t *testing.T) {
 	fixtureDir := filepath.Join("testdata", "inject", "with-existing")
 	globPattern := filepath.Join(fixtureDir, "*.html")
 
-	stdout, stderr, code := runCLI(t, "inject", "--glob", globPattern, "--package", fixtureDir, "--dry-run", "--format", "json")
-	if code != 0 {
-		t.Fatalf("Expected exit code 0, got %d\nstderr: %s", code, stderr)
-	}
+	for _, jobs := range []string{"1", "4"} {
+		stdout, stderr, code := runCLI(t, "inject", "--glob", globPattern, "--package", fixtureDir, "--dry-run", "--format", "json", "--jobs", jobs)
+		if code != 0 {
+			t.Fatalf("Expected exit code 0, got %d\nstderr: %s", code, stderr)
+		}
 
-	// Should output JSON lines
-	lines := strings.Split(strings.TrimSpace(stdout), "\n")
-	for _, line := range lines {
-		var result map[string]any
-		if err := json.Unmarshal([]byte(line), &result); err != nil {
-			// The last line might be stats, try parsing that
-			var stats map[string]int
-			if err := json.Unmarshal([]byte(line), &stats); err != nil {
-				t.Fatalf("Failed to parse JSON line: %v\nline: %s", err, line)
+		var files []string
+		for line := range strings.Lines(stdout) {
+			var result inject.Result
+			if err := json.Unmarshal([]byte(line), &result); err != nil || !result.Modified || result.File == "" {
+				t.Fatalf("Expected a modified file on stdout, got %q", line)
 			}
+			files = append(files, filepath.Base(result.File))
+		}
+		if !slices.Equal(files, []string{"expected.html", "index.html"}) {
+			t.Errorf("Unexpected file order with --jobs %s: %v", jobs, files)
+		}
+
+		var stats inject.Stats
+		if err := json.Unmarshal([]byte(stderr), &stats); err != nil || stats.Total != len(files) || stats.Updated != 2 {
+			t.Errorf("Expected stats for two updates on stderr, got %q", stderr)
 		}
 	}
 }
@@ -1232,14 +1237,42 @@ func TestGenerateWarnsOnMissingDependency(t *testing.T) {
 	}
 }
 
-func TestGenerateWarnsOnMissingPackageJSON(t *testing.T) {
-	dir := t.TempDir()
-	_, stderr, code := runCLI(t, "generate", "--package", dir)
-	if code != 0 {
-		t.Fatalf("Expected exit code 0, got %d\nstderr: %s", code, stderr)
+func TestGenerateSelectedPackage(t *testing.T) {
+	for _, tc := range []struct{ dir, deps, golden string }{
+		{"workspace-package-deps", "packages/core", "expected-core-deps.json"},
+		{"generate/no-install/frontend", "packages/component", "expected.json"},
+	} {
+		dir := filepath.Join("testdata", tc.dir)
+		stdout, stderr, code := runCLI(t, "generate", "--package", dir, "--package-deps", tc.deps)
+		if code != 0 {
+			t.Fatalf("Expected exit code 0 for %s, got %d\nstderr: %s", tc.deps, code, stderr)
+		}
+		compareOrUpdateGolden(t, filepath.Join(dir, tc.golden), stdout)
 	}
-	if !strings.Contains(stderr, "package.json") {
-		t.Errorf("Expected warning about missing package.json, got: %s", stderr)
+}
+
+func TestGenerateManifestErrors(t *testing.T) {
+	dir := filepath.Join("testdata", "generate", "no-install")
+	for _, tc := range []struct {
+		name, root, deps, diagnostic string
+	}{
+		{"missing root", t.TempDir(), "", "package.json"},
+		{"invalid root", filepath.Join(dir, "invalid"), "", "package.json"},
+		{"missing selection", dir, "missing", "package.json"},
+		{"invalid selection", dir, "invalid", "package.json"},
+		{"no installation", dir, "frontend", "node_modules"},
+		{"only workspace exports", filepath.Join(dir, "frontend"), ".", "node_modules"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := []string{"generate", "--package", tc.root}
+			if tc.deps != "" {
+				args = append(args, "--package-deps", tc.deps, "--path-base", tc.deps)
+			}
+			stdout, stderr, code := runCLI(t, args...)
+			if code != 1 || stdout != "" || !strings.Contains(stderr, tc.diagnostic) {
+				t.Fatalf("want exit 1, empty stdout and %q on stderr, got %d, %q, %q", tc.diagnostic, code, stdout, stderr)
+			}
+		})
 	}
 }
 

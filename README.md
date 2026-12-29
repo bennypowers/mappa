@@ -96,8 +96,13 @@ Flags:
   -o, --output string        Output file (default: stdout)
 ```
 
-Warnings about declared dependencies that could not be resolved are written to
-stderr. Use `--strict` to turn them into a non-zero exit.
+`generate` requires a readable, valid `package.json` at the root and in any
+directory selected with `--package-deps`. When that selection resolves no
+imports or produces warnings, a missing `node_modules` directory is an error.
+Workspaces that resolve entirely from local packages need no installation.
+
+Warnings about individual unresolved dependencies are written to stderr.
+Use `--strict` to turn them into a non-zero exit.
 
 **Examples:**
 
@@ -213,6 +218,10 @@ Flags:
 The exit code is 0 only when every matched file was processed successfully.
 If the generated map is empty, the file is left unchanged. A `--glob` pattern
 that matches no files exits 1.
+
+With `--format json`, stdout contains one NDJSON record per modified or failed
+file, sorted by file path. The summary is written as JSON to stderr. Unchanged
+files count toward the summary only.
 
 ### `mappa validate`
 

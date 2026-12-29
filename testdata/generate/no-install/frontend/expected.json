@@ -1,0 +1,5 @@
+{
+  "imports": {
+    "component": "/packages/component/index.js"
+  }
+}

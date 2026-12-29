@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 
 	"github.com/bmatcuk/doublestar/v4"
@@ -129,12 +130,13 @@ func run(cmd *cobra.Command, args []string) error {
 	var stats inject.Stats
 	stats.Total = len(files)
 
-	encoder := json.NewEncoder(os.Stdout)
+	// Keep text output streaming. Only JSON records depend on file order.
+	var records []inject.Result
 	for result := range results {
 		if result.Error != "" {
 			stats.Errors++
 			if format == "json" {
-				_ = encoder.Encode(result)
+				records = append(records, result)
 			} else {
 				fmt.Fprintf(os.Stderr, "Error: %s: %s\n", result.File, result.Error)
 			}
@@ -145,7 +147,7 @@ func run(cmd *cobra.Command, args []string) error {
 				stats.Updated++
 			}
 			if format == "json" {
-				_ = encoder.Encode(result)
+				records = append(records, result)
 			} else {
 				action := "updated"
 				if dryRun {
@@ -175,8 +177,16 @@ func run(cmd *cobra.Command, args []string) error {
 				stats.Updated+stats.Inserted, stats.Updated, stats.Inserted, stats.Skipped, stats.Errors)
 		}
 	} else {
-		statsJSON, _ := json.Marshal(stats)
-		fmt.Println(string(statsJSON))
+		sort.Slice(records, func(i, j int) bool { return records[i].File < records[j].File })
+		encoder := json.NewEncoder(cmd.OutOrStdout())
+		for _, result := range records {
+			if err := encoder.Encode(result); err != nil {
+				return fmt.Errorf("encoding result for %s: %w", result.File, err)
+			}
+		}
+		if err := json.NewEncoder(cmd.ErrOrStderr()).Encode(stats); err != nil {
+			return fmt.Errorf("encoding inject stats: %w", err)
+		}
 	}
 
 	if stats.Errors > 0 {
