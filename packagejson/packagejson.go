@@ -115,11 +115,14 @@ type WildcardExport struct {
 
 // Parse parses package.json data.
 func Parse(data []byte) (*PackageJSON, error) {
-	var pkg PackageJSON
+	var pkg *PackageJSON
 	if err := json.Unmarshal(data, &pkg); err != nil {
 		return nil, err
 	}
-	return &pkg, nil
+	if pkg == nil {
+		return nil, errors.New("package.json must be a JSON object")
+	}
+	return pkg, nil
 }
 
 // MaxPackageJSONSize caps manifest reads so an untrusted package.json cannot

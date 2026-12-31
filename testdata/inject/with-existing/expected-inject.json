@@ -1,0 +1,14 @@
+{
+  "files": [
+    "expected.html",
+    "index.html"
+  ],
+  "summary": {
+    "total": 2,
+    "updated": 2,
+    "inserted": 0,
+    "skipped": 0,
+    "errors": 0,
+    "duration_ms": 0
+  }
+}

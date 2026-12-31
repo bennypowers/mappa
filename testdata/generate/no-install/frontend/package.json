@@ -1,0 +1,7 @@
+{
+  "name": "frontend",
+  "workspaces": ["packages/*"],
+  "dependencies": {
+    "lit": "^3.0.0"
+  }
+}

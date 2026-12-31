@@ -19,7 +19,9 @@ along with this program. If not, see <http://www.gnu.org/licenses/>.
 package generate
 
 import (
+	"errors"
 	"fmt"
+	iofs "io/fs"
 	"path/filepath"
 
 	"github.com/spf13/cobra"
@@ -28,6 +30,7 @@ import (
 	"bennypowers.dev/mappa/fs"
 	"bennypowers.dev/mappa/importmap"
 	"bennypowers.dev/mappa/internal/output"
+	"bennypowers.dev/mappa/packagejson"
 	"bennypowers.dev/mappa/resolve"
 	"bennypowers.dev/mappa/resolve/local"
 )
@@ -120,28 +123,58 @@ func run(cmd *cobra.Command, args []string) error {
 		Conditions:      viper.GetStringSlice("conditions"),
 		IncludePackages: viper.GetStringSlice("include-package"),
 		Exclude:         viper.GetStringSlice("exclude"),
-		InputMap:        inputMap,
 		PathBase:        viper.GetString("path-base"),
 		PackageDeps:     viper.GetString("package-deps"),
 	}
 
 	logger := output.NewWarningLogger(cmd.ErrOrStderr())
-	resolver, err := opts.Apply(local.New(osfs, logger))
+	cache := packagejson.NewMemoryCache()
+	resolver, err := opts.Apply(local.New(osfs, logger).WithPackageCache(cache))
 	if err != nil {
 		return err
+	}
+
+	// The library tolerates missing manifests. The CLI requires the root
+	// and any explicitly selected manifest to be readable.
+	if err := loadManifest(osfs, cache, absRoot); err != nil {
+		return err
+	}
+	if dir := opts.PackageDeps; dir != "" {
+		if !filepath.IsAbs(dir) {
+			dir = filepath.Join(absRoot, dir)
+		}
+		if err := loadManifest(osfs, cache, dir); err != nil {
+			return fmt.Errorf("--package-deps: %w", err)
+		}
 	}
 
 	generatedMap, err := resolver.Resolve(absRoot)
 	if err != nil {
 		return fmt.Errorf("failed to resolve: %w", err)
 	}
-	if viper.GetBool("strict") && len(logger.Warnings()) > 0 {
-		return fmt.Errorf("%d unresolved dependency warning(s) (strict mode)", len(logger.Warnings()))
+	// A workspace can resolve entirely from local packages. Its own exports
+	// can also mask missing dependencies, so check warnings as well as imports.
+	warnings := logger.Warnings()
+	if opts.PackageDeps != "" && (len(generatedMap.Imports) == 0 || len(warnings) > 0) {
+		modules := filepath.Join(resolve.FindWorkspaceRoot(osfs, absRoot), "node_modules")
+		info, err := osfs.Stat(modules)
+		if err != nil {
+			return fmt.Errorf("--package-deps %s: cannot locate installed dependencies: %w", opts.PackageDeps, err)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("--package-deps %s: %s is not a directory", opts.PackageDeps, modules)
+		}
+	}
+	if viper.GetBool("strict") && len(warnings) > 0 {
+		return fmt.Errorf("%d unresolved dependency warning(s) (strict mode)", len(warnings))
 	}
 
-	optimizeLevel := viper.GetInt("optimize")
+	// Check the resolved imports before manual overrides can hide an empty result.
 	outputMap := generatedMap
-	if optimizeLevel >= 1 {
+	if inputMap != nil {
+		outputMap = outputMap.Merge(inputMap)
+	}
+	if viper.GetInt("optimize") >= 1 {
 		outputMap = outputMap.Simplify()
 	}
 
@@ -155,4 +188,17 @@ func run(cmd *cobra.Command, args []string) error {
 	}
 
 	return output.ImportMap(osfs, outputMap, format)
+}
+
+func loadManifest(osfs fs.FileSystem, cache packagejson.Cache, dir string) error {
+	path := filepath.Join(dir, "package.json")
+	_, err := cache.GetOrLoad(path, func() (*packagejson.PackageJSON, error) {
+		return packagejson.ParseFile(osfs, path)
+	})
+	// Filesystem errors already carry the path. JSON decoding errors do not.
+	var pathErr *iofs.PathError
+	if err != nil && !errors.As(err, &pathErr) {
+		return fmt.Errorf("cannot load %s: %w", path, err)
+	}
+	return err
 }
