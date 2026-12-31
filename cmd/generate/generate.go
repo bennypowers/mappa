@@ -19,7 +19,9 @@ along with this program. If not, see <http://www.gnu.org/licenses/>.
 package generate
 
 import (
+	"errors"
 	"fmt"
+	iofs "io/fs"
 	"path/filepath"
 
 	"github.com/spf13/cobra"
@@ -121,7 +123,6 @@ func run(cmd *cobra.Command, args []string) error {
 		Conditions:      viper.GetStringSlice("conditions"),
 		IncludePackages: viper.GetStringSlice("include-package"),
 		Exclude:         viper.GetStringSlice("exclude"),
-		InputMap:        inputMap,
 		PathBase:        viper.GetString("path-base"),
 		PackageDeps:     viper.GetString("package-deps"),
 	}
@@ -168,9 +169,12 @@ func run(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("%d unresolved dependency warning(s) (strict mode)", len(warnings))
 	}
 
-	optimizeLevel := viper.GetInt("optimize")
+	// Check the resolved imports before manual overrides can hide an empty result.
 	outputMap := generatedMap
-	if optimizeLevel >= 1 {
+	if inputMap != nil {
+		outputMap = outputMap.Merge(inputMap)
+	}
+	if viper.GetInt("optimize") >= 1 {
 		outputMap = outputMap.Simplify()
 	}
 
@@ -191,8 +195,10 @@ func loadManifest(osfs fs.FileSystem, cache packagejson.Cache, dir string) error
 	_, err := cache.GetOrLoad(path, func() (*packagejson.PackageJSON, error) {
 		return packagejson.ParseFile(osfs, path)
 	})
-	if err != nil {
+	// Filesystem errors already carry the path. JSON decoding errors do not.
+	var pathErr *iofs.PathError
+	if err != nil && !errors.As(err, &pathErr) {
 		return fmt.Errorf("cannot load %s: %w", path, err)
 	}
-	return nil
+	return err
 }

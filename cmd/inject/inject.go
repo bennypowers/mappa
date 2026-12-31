@@ -21,8 +21,10 @@ package inject
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"time"
 
@@ -114,12 +116,18 @@ func run(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("invalid format %q: must be 'text' or 'json'", format)
 	}
 
+	// Collect JSON warnings for the summary and stream text warnings as they occur.
+	var warningOutput io.Writer
+	if format == "text" {
+		warningOutput = cmd.ErrOrStderr()
+	}
+	logger := output.NewWarningLogger(warningOutput)
 	opts := inject.Options{
 		Template:   templateArg,
 		Conditions: conditions,
 		Parallel:   parallel,
 		DryRun:     dryRun,
-		Logger:     output.NewWarningLogger(os.Stderr),
+		Logger:     logger,
 	}
 
 	// Run inject
@@ -184,12 +192,23 @@ func run(cmd *cobra.Command, args []string) error {
 				return fmt.Errorf("encoding result for %s: %w", result.File, err)
 			}
 		}
-		if err := json.NewEncoder(cmd.ErrOrStderr()).Encode(stats); err != nil {
+		warnings := logger.Warnings()
+		slices.Sort(warnings)
+		summary := struct {
+			inject.Stats
+			Warnings []string `json:"warnings,omitempty"`
+		}{stats, slices.Compact(warnings)}
+		if err := json.NewEncoder(cmd.ErrOrStderr()).Encode(summary); err != nil {
 			return fmt.Errorf("encoding inject stats: %w", err)
 		}
 	}
 
 	if stats.Errors > 0 {
+		// Each failed file already has a diagnostic on stdout. Keep Cobra
+		// from appending a plain-text error to the JSON summary.
+		if format == "json" {
+			cmd.SilenceErrors = true
+		}
 		return fmt.Errorf("%d of %d files failed", stats.Errors, stats.Total)
 	}
 

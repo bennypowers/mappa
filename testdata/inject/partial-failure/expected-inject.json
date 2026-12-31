@@ -1,0 +1,14 @@
+{
+  "files": [
+    "bad.html",
+    "index.html"
+  ],
+  "summary": {
+    "total": 2,
+    "updated": 0,
+    "inserted": 1,
+    "skipped": 0,
+    "errors": 1,
+    "duration_ms": 0
+  }
+}

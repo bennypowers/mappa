@@ -99,6 +99,7 @@ Flags:
 `generate` requires a readable, valid `package.json` at the root and in any
 directory selected with `--package-deps`. When that selection resolves no
 imports or produces warnings, a missing `node_modules` directory is an error.
+This check runs before merging overrides from `--input-map`.
 Workspaces that resolve entirely from local packages need no installation.
 
 Warnings about individual unresolved dependencies are written to stderr.
@@ -220,8 +221,10 @@ If the generated map is empty, the file is left unchanged. A `--glob` pattern
 that matches no files exits 1.
 
 With `--format json`, stdout contains one NDJSON record per modified or failed
-file, sorted by file path. The summary is written as JSON to stderr. Unchanged
-files count toward the summary only.
+file, sorted by file path. Failed records include an `error` field. The batch
+writes a single JSON summary to stderr. Non-fatal warnings appear once each
+in the sorted `warnings` array when present. Unchanged files count toward the
+summary only. A batch with failures still exits 1.
 
 ### `mappa validate`
 

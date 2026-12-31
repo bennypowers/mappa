@@ -19,7 +19,6 @@ package main
 import (
 	"bytes"
 	"encoding/json"
-	"flag"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,9 +27,8 @@ import (
 	"testing"
 
 	"bennypowers.dev/mappa/inject"
+	"bennypowers.dev/mappa/testutil"
 )
-
-var update = flag.Bool("update", false, "update golden files")
 
 func TestMain(m *testing.M) {
 	// Build the binary before running tests
@@ -57,16 +55,14 @@ func mustGetwd() string {
 func compareOrUpdateGolden(t *testing.T, goldenPath string, actual string) {
 	t.Helper()
 
-	if *update {
-		if err := os.WriteFile(goldenPath, []byte(actual), 0644); err != nil {
-			t.Fatalf("Failed to update golden file: %v", err)
-		}
-		return
-	}
-
-	expected, err := os.ReadFile(goldenPath)
+	relative, err := filepath.Rel("testdata", goldenPath)
 	if err != nil {
-		t.Fatalf("Failed to read golden file %s: %v", goldenPath, err)
+		t.Fatal(err)
+	}
+	expected := testutil.LoadGoldenFile(t, relative)
+	if expected == nil {
+		testutil.UpdateGoldenFile(t, relative, []byte(actual))
+		return
 	}
 
 	// Normalize line endings and trailing whitespace
@@ -752,6 +748,12 @@ func TestGenerateEmptyProject(t *testing.T) {
 	}
 
 	compareOrUpdateGolden(t, filepath.Join(dir, "expected.json"), stdout)
+
+	// A manual import does not mean the selected dependencies were resolved.
+	stdout, stderr, code = runCLI(t, "generate", "--package", dir, "--package-deps", ".", "--input-map", filepath.Join(dir, "input.json"))
+	if code != 1 || stdout != "" || !strings.Contains(stderr, "node_modules") {
+		t.Fatalf("Expected an installation error before merging the input map, got %d, %q, %q", code, stdout, stderr)
+	}
 }
 
 func TestShortFlags(t *testing.T) {
@@ -892,30 +894,54 @@ func TestInjectInsertNew(t *testing.T) {
 }
 
 func TestInjectJSONFormat(t *testing.T) {
-	fixtureDir := filepath.Join("testdata", "inject", "with-existing")
-	globPattern := filepath.Join(fixtureDir, "*.html")
+	for _, tc := range []struct {
+		fixture string
+		exit    int
+	}{
+		{"inject/with-existing", 0},
+		{"inject/partial-failure", 1},
+		{"inject/no-imports", 0},
+		{"trace/unresolvable", 0},
+	} {
+		for _, jobs := range []string{"1", "4"} {
+			t.Run(tc.fixture+"/jobs-"+jobs, func(t *testing.T) {
+				dir := filepath.Join("testdata", tc.fixture)
+				// The overlapping patterns must not produce duplicate records or counts.
+				glob := filepath.Join(dir, "{index.html,*.html}")
+				stdout, stderr, code := runCLI(t, "inject", "--glob", glob, "--package", dir, "--dry-run", "--format", "json", "--jobs", jobs)
+				if code != tc.exit {
+					t.Fatalf("Expected exit code %d, got %d: %s", tc.exit, code, stderr)
+				}
+				var summary struct {
+					inject.Stats
+					Warnings []string `json:"warnings,omitempty"`
+				}
+				if err := json.Unmarshal([]byte(stderr), &summary); err != nil {
+					t.Fatalf("Expected a single JSON summary on stderr, got %q", stderr)
+				}
 
-	for _, jobs := range []string{"1", "4"} {
-		stdout, stderr, code := runCLI(t, "inject", "--glob", globPattern, "--package", fixtureDir, "--dry-run", "--format", "json", "--jobs", jobs)
-		if code != 0 {
-			t.Fatalf("Expected exit code 0, got %d\nstderr: %s", code, stderr)
-		}
-
-		var files []string
-		for line := range strings.Lines(stdout) {
-			var result inject.Result
-			if err := json.Unmarshal([]byte(line), &result); err != nil || !result.Modified || result.File == "" {
-				t.Fatalf("Expected a modified file on stdout, got %q", line)
-			}
-			files = append(files, filepath.Base(result.File))
-		}
-		if !slices.Equal(files, []string{"expected.html", "index.html"}) {
-			t.Errorf("Unexpected file order with --jobs %s: %v", jobs, files)
-		}
-
-		var stats inject.Stats
-		if err := json.Unmarshal([]byte(stderr), &stats); err != nil || stats.Total != len(files) || stats.Updated != 2 {
-			t.Errorf("Expected stats for two updates on stderr, got %q", stderr)
+				files := []string{}
+				failures := 0
+				for line := range strings.Lines(stdout) {
+					var result inject.Result
+					if err := json.Unmarshal([]byte(line), &result); err != nil || result.File == "" || (!result.Modified && result.Error == "") {
+						t.Fatalf("Expected a modified or failed file on stdout, got %q", line)
+					}
+					if result.Error != "" {
+						failures++
+					}
+					files = append(files, filepath.Base(result.File))
+				}
+				if failures != summary.Errors {
+					t.Fatalf("Got %d error records for %d failures", failures, summary.Errors)
+				}
+				summary.Duration = 0 // Elapsed time varies across runs.
+				actual, err := json.MarshalIndent(map[string]any{"files": files, "summary": summary}, "", "  ")
+				if err != nil {
+					t.Fatal(err)
+				}
+				compareOrUpdateGolden(t, filepath.Join(dir, "expected-inject.json"), string(actual)+"\n")
+			})
 		}
 	}
 }
@@ -1249,6 +1275,21 @@ func TestGenerateSelectedPackage(t *testing.T) {
 		}
 		compareOrUpdateGolden(t, filepath.Join(dir, tc.golden), stdout)
 	}
+
+	dir := filepath.Join("testdata", "generate", "no-install")
+	stdout, stderr, code := runCLI(t, "generate", "--package", filepath.Join(dir, "frontend"),
+		"--package-deps", "packages/component", "--input-map", filepath.Join(dir, "input.json"))
+	if code != 0 {
+		t.Fatalf("Expected local workspace imports to resolve, got %d: %s", code, stderr)
+	}
+	mfs := testutil.NewFixtureFS(t, "generate/no-install", "/test")
+	override, err := mfs.ReadFile("/test/input.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(stdout) != strings.TrimSpace(string(override)) {
+		t.Errorf("Expected the manual override to take precedence, got %s", stdout)
+	}
 }
 
 func TestGenerateManifestErrors(t *testing.T) {
@@ -1258,8 +1299,10 @@ func TestGenerateManifestErrors(t *testing.T) {
 	}{
 		{"missing root", t.TempDir(), "", "package.json"},
 		{"invalid root", filepath.Join(dir, "invalid"), "", "package.json"},
+		{"null root", filepath.Join(dir, "null"), "", "package.json"},
 		{"missing selection", dir, "missing", "package.json"},
 		{"invalid selection", dir, "invalid", "package.json"},
+		{"null selection", dir, "null", "package.json"},
 		{"no installation", dir, "frontend", "node_modules"},
 		{"only workspace exports", filepath.Join(dir, "frontend"), ".", "node_modules"},
 	} {
@@ -1271,6 +1314,9 @@ func TestGenerateManifestErrors(t *testing.T) {
 			stdout, stderr, code := runCLI(t, args...)
 			if code != 1 || stdout != "" || !strings.Contains(stderr, tc.diagnostic) {
 				t.Fatalf("want exit 1, empty stdout and %q on stderr, got %d, %q, %q", tc.diagnostic, code, stdout, stderr)
+			}
+			if tc.diagnostic == "package.json" && strings.Count(stderr, filepath.Join(tc.root, tc.deps, "package.json")) != 1 {
+				t.Errorf("Expected the failing manifest path exactly once, got %q", stderr)
 			}
 		})
 	}
