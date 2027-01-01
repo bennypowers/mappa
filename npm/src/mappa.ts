@@ -48,6 +48,8 @@ export interface ResolveOptions {
 export interface ImportMap {
   imports?: Record<string, string>;
   scopes?: Record<string, Record<string, string>>;
+  /** Subresource integrity metadata keyed by module URL. */
+  integrity?: Record<string, string>;
   /** Non-fatal resolution problems, present when `allowPartial` is enabled. */
   warnings?: string[];
 }
