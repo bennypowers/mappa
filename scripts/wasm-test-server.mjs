@@ -13,7 +13,12 @@ if (!urlFile) {
   process.exit(1);
 }
 
-const server = createServer((req, res) => {
+// Coordinate cancellation with the client without relying on sleeps.
+const streamClosed = Promise.withResolvers();
+const started = Promise.withResolvers();
+const closed = Promise.withResolvers();
+
+const server = createServer(async (req, res) => {
   const { pathname } = new URL(req.url ?? "/", "http://localhost");
   switch (pathname) {
     case "/ok":
@@ -27,6 +32,32 @@ const server = createServer((req, res) => {
     case "/large":
       res.writeHead(200, { "content-type": "text/plain" });
       res.end("x".repeat(4096));
+      break;
+    case "/stream":
+      // Exceed the cap without a Content-Length or EOF.
+      res.once("close", () => streamClosed.resolve());
+      res.write("x".repeat(1024));
+      setImmediate(() => res.write("x"));
+      break;
+    case "/stream/closed":
+      await streamClosed.promise;
+      res.end("closed");
+      break;
+    case "/cancel":
+      res.once("close", () => closed.resolve());
+      res.write("waiting");
+      started.resolve();
+      break;
+    case "/started":
+      await started.promise;
+      res.end("started");
+      break;
+    case "/closed":
+      await closed.promise;
+      res.end("closed");
+      break;
+    case "/header":
+      res.end(req.headers.accept);
       break;
     case "/slow":
       setTimeout(() => {

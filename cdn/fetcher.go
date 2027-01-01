@@ -29,10 +29,7 @@ import (
 // Real registry packuments (for example vite) exceed 32 MiB, so the default
 // must be large enough to admit them.
 //
-// Native builds stream the body and stop reading once the limit is exceeded,
-// so the cap bounds transfer and memory. WASM builds receive a fully buffered
-// body from tinywasm/fetch and validate the cap after transfer, so there it
-// guards downstream parsing but not the transfer itself.
+// Both native and WASM builds stop reading as soon as the limit is exceeded.
 const DefaultMaxResponseSize = 64 << 20
 
 // Sentinel errors exposed by FetchError so callers can classify failures
@@ -60,8 +57,6 @@ type HeaderFetcher interface {
 }
 
 // HTTPFetcher implements Fetcher.
-// Native builds stream through net/http and enforce the size limit while
-// reading; WASM builds use tinywasm/fetch, which buffers before delivery.
 type HTTPFetcher struct {
 	maxResponseSize int
 }
@@ -83,12 +78,8 @@ func (f *HTTPFetcher) WithMaxResponseSize(n int) *HTTPFetcher {
 }
 
 // Fetch retrieves content from the given URL.
-// Native builds enforce the size limit while streaming and abort the request
-// on context cancellation or deadline.
-// WASM builds check the limit only after the body has been buffered, and
-// cancellation without a deadline stops waiting for the response without
-// aborting the underlying request; a context deadline is forwarded to the
-// request as its timeout and does abort it.
+// The limit is enforced while streaming. Context cancellation or a deadline
+// aborts the underlying request.
 func (f *HTTPFetcher) Fetch(ctx context.Context, url string) ([]byte, error) {
 	return f.fetch(ctx, url, nil)
 }
