@@ -300,6 +300,7 @@ Mappa is written in Go for speed. Benchmarked against [@jspm/generator][jspm] on
 ## JavaScript API
 
 The npm package includes a WASM-powered JavaScript API alongside the CLI.
+CI runs the npm tests on Node.js 22.
 
 ### `resolve(rootDir, options?)`
 
@@ -327,6 +328,10 @@ const importMap = await resolve('.', {
 | `optimize` | `0 \| 1` | 0=none, 1=simplify+dedup (default: 1) |
 | `pathBase` | `string` | Rebase workspace paths relative to this directory |
 | `packageDeps` | `string` | Limit dependency resolution to this package's dependencies |
+
+If your input map includes subresource integrity metadata, pass it in
+`inputMap.integrity` as a record keyed by module URL. The returned map
+preserves those entries in `integrity`.
 
 `resolve()` reads from the local filesystem and is therefore Node-only; in
 browsers use `generate()`, which resolves through a CDN.

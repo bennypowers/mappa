@@ -53,15 +53,17 @@ describe("resolve", () => {
     assert.ok(Object.keys(im.scopes).length > 0);
   });
 
-  it("accepts inputMap option", async () => {
+  it("merges inputMap imports and preserves their integrity metadata", async () => {
     const inputMap: ImportMap = {
       imports: { "custom-pkg": "/custom/path.js" },
+      integrity: { "/custom/path.js": "sha384-abc123" },
     };
     const im = await resolve(fixtureDir("resolve", "simple-pkg"), {
       inputMap,
     });
     assert.ok(im.imports);
     assert.equal(im.imports["custom-pkg"], "/custom/path.js");
+    assert.deepEqual(im.integrity, inputMap.integrity);
     assert.ok(im.imports["lit"]);
   });
 
