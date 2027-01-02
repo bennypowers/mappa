@@ -21,74 +21,112 @@ package cdn
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
+	"syscall/js"
 	"time"
-
-	"github.com/tinywasm/fetch"
 )
 
-// fetch retrieves url with tinywasm/fetch under WASM. The library delivers a
-// fully buffered body, so the size limit is validated after transfer rather
-// than enforced while reading; native builds stream through net/http instead.
+// fetch reads the Fetch API's response stream so a body without a known
+// length can be stopped before the browser buffers the entire response.
 func (f *HTTPFetcher) fetch(ctx context.Context, url string, headers map[string]string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, newContextFetchError(url, err)
+	}
+	if url == "" {
+		return nil, newFetchError(url, errors.New("endpoint cannot be empty"))
+	}
+
+	// Keep relative registry paths rooted at the origin, even on nested pages.
+	requestURL := url
+	if !strings.HasPrefix(url, "https://") && !strings.HasPrefix(url, "http://") {
+		if location := js.Global().Get("location"); location.Truthy() {
+			requestURL = location.Get("origin").String() + "/" + strings.TrimLeft(url, "/")
+		}
+	}
+
+	controller := js.Global().Get("AbortController").New()
+	abort := func() { controller.Call("abort") }
+	stop := context.AfterFunc(ctx, abort)
+	defer stop()
+
+	// Only one promise is outstanding at a time. Reuse the callbacks across
+	// the fetch and all reads, and release them once the last promise settles.
 	type result struct {
-		body []byte
-		err  error
+		value js.Value
+		err   error
 	}
 	done := make(chan result, 1)
-
-	req := fetch.Get(url)
-	for key, value := range headers {
-		req = req.Header(key, value)
+	resolve := js.FuncOf(func(_ js.Value, args []js.Value) any {
+		done <- result{value: args[0]}
+		return nil
+	})
+	defer resolve.Release()
+	reject := js.FuncOf(func(_ js.Value, args []js.Value) any {
+		done <- result{err: errors.New(js.Global().Call("String", args[0]).String())}
+		return nil
+	})
+	defer reject.Release()
+	await := func(promise js.Value) (js.Value, error) {
+		promise.Call("then", resolve, reject)
+		r := <-done
+		if err := ctx.Err(); err != nil {
+			return js.Undefined(), newContextFetchError(url, err)
+		}
+		if r.err != nil {
+			if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= 10*time.Millisecond {
+				return js.Undefined(), newContextFetchError(url, context.DeadlineExceeded)
+			}
+			return js.Undefined(), newFetchError(url, r.err)
+		}
+		return r.value, nil
 	}
-	deadline, hasDeadline := ctx.Deadline()
-	if hasDeadline {
-		if ms := int(time.Until(deadline).Milliseconds()); ms > 0 {
-			req = req.Timeout(ms)
+
+	h := make(map[string]any, len(headers))
+	for key, value := range headers {
+		h[key] = value
+	}
+	resp, err := await(js.Global().Call("fetch", requestURL, map[string]any{
+		"headers": h,
+		"signal":  controller.Get("signal"),
+	}))
+	if err != nil {
+		return nil, err
+	}
+	if status := resp.Get("status").Int(); status != 200 {
+		abort()
+		return nil, &FetchError{
+			URL:        url,
+			StatusCode: status,
+			Message:    fmt.Sprintf("HTTP %d", status),
 		}
 	}
 
 	maxSize := f.effectiveMaxResponseSize()
-
-	req.Send(func(resp *fetch.Response, err error) {
+	body := []byte{}
+	stream := resp.Get("body")
+	if stream.IsNull() {
+		return body, nil
+	}
+	reader := stream.Call("getReader")
+	defer reader.Call("releaseLock")
+	for {
+		part, err := await(reader.Call("read"))
 		if err != nil {
-			// The transport may report an empty or unhelpful error when the
-			// request timeout fires. Fall back to the context state, which
-			// shares the same deadline.
-			ctxErr := ctx.Err()
-			if ctxErr == nil && hasDeadline && time.Until(deadline) <= 10*time.Millisecond {
-				// The transport timeout shares the context deadline but may
-				// fire a hair earlier; treat an error inside that window as a
-				// timeout.
-				ctxErr = context.DeadlineExceeded
-			}
-			if ctxErr != nil {
-				done <- result{nil, newContextFetchError(url, ctxErr)}
-				return
-			}
-			done <- result{nil, newFetchError(url, err)}
-			return
+			return nil, err
 		}
-		if resp.Status != 200 {
-			done <- result{nil, &FetchError{
-				URL:        url,
-				StatusCode: resp.Status,
-				Message:    fmt.Sprintf("HTTP %d", resp.Status),
-			}}
-			return
+		if part.Get("done").Bool() {
+			return body, nil
 		}
-		body := resp.Body()
-		if len(body) > maxSize {
-			done <- result{nil, newTooLargeError(url, maxSize)}
-			return
+		chunk := part.Get("value")
+		n := chunk.Length()
+		if n > maxSize-len(body) {
+			abort()
+			return nil, newTooLargeError(url, maxSize)
 		}
-		done <- result{body, nil}
-	})
-
-	select {
-	case r := <-done:
-		return r.body, r.err
-	case <-ctx.Done():
-		return nil, newContextFetchError(url, ctx.Err())
+		offset := len(body)
+		body = append(body, make([]byte, n)...)
+		js.CopyBytesToGo(body[offset:], chunk)
 	}
 }

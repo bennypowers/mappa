@@ -21,6 +21,7 @@ package cdn
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -86,5 +87,59 @@ func TestHTTPFetcherWASMTimeout(t *testing.T) {
 	}
 	if elapsed >= 400*time.Millisecond {
 		t.Errorf("fetch took %v; expected it to abort near the 50ms deadline", elapsed)
+	}
+}
+
+func TestHTTPFetcherWASMStreamingLimit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	base := wasmTestServer(t)
+	f := NewHTTPFetcher().WithMaxResponseSize(1024)
+	_, err := f.Fetch(ctx, base+"/stream")
+	if !IsTooLarge(err) {
+		t.Fatalf("expected ErrResponseTooLarge without waiting for EOF, got %v", err)
+	}
+	if _, err := f.Fetch(ctx, base+"/stream/closed"); err != nil {
+		t.Fatalf("oversized stream not aborted: %v", err)
+	}
+}
+
+func TestHTTPFetcherWASMCancel(t *testing.T) {
+	base := wasmTestServer(t)
+	f := NewHTTPFetcher()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := f.Fetch(ctx, base+"/cancel")
+		done <- err
+	}()
+
+	// Check the server saw the connection close, not just that Fetch returned.
+	probe, stop := context.WithTimeout(t.Context(), 2*time.Second)
+	defer stop()
+	if _, err := f.Fetch(probe, base+"/started"); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	if _, err := f.Fetch(probe, base+"/closed"); err != nil {
+		t.Fatalf("request not aborted: %v", err)
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("expected context.Canceled, got %v", err)
+		}
+	case <-probe.Done():
+		t.Fatal("Fetch did not return after cancellation")
+	}
+}
+
+func TestHTTPFetcherWASMExactLimit(t *testing.T) {
+	const accept = "application/vnd.npm.install-v1+json"
+	f := NewHTTPFetcher().WithMaxResponseSize(len(accept))
+	body, err := f.FetchWithHeaders(t.Context(), wasmTestServer(t)+"/header", map[string]string{"Accept": accept})
+	if err != nil || string(body) != accept {
+		t.Fatalf("body = %q, err = %v, want Accept header at exact limit", body, err)
 	}
 }
